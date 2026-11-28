@@ -29,10 +29,6 @@ export function loadSfx(): void {
       console.warn(`sfx ${name}: ${e instanceof Error ? e.message : String(e)}`);
     });
   }
-  const failed = (e: unknown): void => { console.warn(`audio: ${String(e)}`); };
-  renderAmbience().then((c) => { ambClip = c; }, failed);
-  renderBuild().then((c) => { buildClip = c; }, failed);
-  renderRun().then((c) => { runClip = c; }, failed);
 }
 
 export function play(name: Sfx): void {
@@ -106,7 +102,20 @@ export function setSuspended(on: boolean): void {
 }
 
 /** Each frame, once the mixer runs and the renders are in: the hum and the stems start. */
+let __bedsStarted = false;
+function startBeds(): void {
+  if (__bedsStarted) return;
+  __bedsStarted = true;
+  void (async () => {
+    const failed = (e: unknown): void => { console.warn(`audio: ${String(e)}`); };
+    renderAmbience().then((c) => { ambClip = c; }, failed);
+    renderBuild().then((c) => { buildClip = c; }, failed);
+    renderRun().then((c) => { runClip = c; }, failed);
+  })();
+}
+
 export function update(): void {
+  startBeds();
   if (context.state !== "running") return;
   const [b, r] = stemGains();
   try {
