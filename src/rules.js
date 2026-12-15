@@ -1,6 +1,9 @@
 // Pure deterministic rules engine for Physics Foundry.
 // No DOM, no Math.random, no Date.now. Everything seeded and serializable.
 
+import { bounds, createShape, meshGears, pivotJoint, rotate, shapeContact } from "./bench-geometry.js";
+import { traceBenchBeams } from "./bench-optics.js";
+
 export const SCHEMA_VERSION = 1;
 
 export const CHAMBER = Object.freeze({ w: 20, h: 12 });
@@ -19,6 +22,14 @@ export const MATERIALS = Object.freeze({
 export const JOINT_TYPES = Object.freeze({
   pin:    { id: "pin",    name: "Pin Joint", size: 0.6, maxLength: 3 },
   spring: { id: "spring", name: "Spring",    size: 0.6, maxLength: 5, stiffness: 40, damping: 4 },
+});
+export const BENCH_JOINT_TYPES = Object.freeze({
+  ...JOINT_TYPES,
+  rope:   { id: "rope",   name: "Rope",      size: 0.6, maxLength: 8 },
+  hinge:  { id: "hinge",  name: "Hinge",     size: 0.6, maxLength: 4 },
+  motor:  { id: "motor",  name: "Motor",     size: 0.6, maxLength: 4 },
+  weld:   { id: "weld",   name: "Welder",    size: 0.6, maxLength: 2.5 },
+  grab:   { id: "grab",   name: "Grab",      size: 0.6, maxLength: 2.5 },
 });
 
 // Compat shims for the phase-0 client stubs (render.js/ui.js).
@@ -112,16 +123,17 @@ export function createSession({ level, seed, mode }) {
 function spawnCheck(state, material) {
   if (state.phase === "run") return { ok: false, reason: "already-running" };
   if (state.phase !== "build") return { ok: false, reason: "session-over" };
-  if (!MATERIALS[material]) return { ok: false, reason: "material-unknown" };
+  if (!Object.hasOwn(MATERIALS, material)) return { ok: false, reason: "material-unknown" };
   if (!state.level.allowedMaterials.includes(material)) return { ok: false, reason: "material-not-allowed" };
   if (state.movesUsed >= state.spawnBudget) return { ok: false, reason: "budget-exhausted" };
+  if (state.mode === "workbench" && state.bodies.length >= 64) return { ok: false, reason: "bench-edit-limit" };
   return { ok: true };
 }
 
 function jointCheck(state, jointType) {
   if (state.phase === "run") return { ok: false, reason: "already-running" };
   if (state.phase !== "build") return { ok: false, reason: "session-over" };
-  if (!JOINT_TYPES[jointType]) return { ok: false, reason: "joint-unknown" };
+  if (!Object.hasOwn(state.mode === "workbench" ? BENCH_JOINT_TYPES : JOINT_TYPES, jointType)) return { ok: false, reason: "joint-unknown" };
   if (!state.level.allowedJoints.includes(jointType)) return { ok: false, reason: "joint-not-allowed" };
   if (state.bodies.length < 2) return { ok: false, reason: "need-two-bodies" };
   return { ok: true };
@@ -132,7 +144,7 @@ export function legalActions(state) {
   for (const mat of Object.keys(MATERIALS)) {
     out.push({ type: "spawn", material: mat, ...spawnCheck(state, mat) });
   }
-  for (const jt of Object.keys(JOINT_TYPES)) {
+  for (const jt of Object.keys(state.mode === "workbench" ? BENCH_JOINT_TYPES : JOINT_TYPES)) {
     out.push({ type: "joint", joint: jt, ...jointCheck(state, jt) });
   }
   let del;
@@ -155,9 +167,10 @@ export function legalActions(state) {
 
 // ---------------------------------------------------------------- commands
 
-const COMMAND_TYPES = new Set(["spawn", "joint", "delete", "run", "reset"]);
+const COMMAND_TYPES = new Set(["spawn", "joint", "delete", "run", "reset", "tool", "jostle"]);
 
 function illegal(state, cmd, reason) {
+  if (state.mode === "workbench") return { state, events: [], error: { code: "illegal", message: reason } };
   const s = clone(state);
   s.commandIds.push(cmd.id);
   s.invalidActions += 1;
@@ -192,6 +205,15 @@ export function applyCommand(state, cmd) {
         return illegal(state, cmd, "out-of-bounds");
       const s = clone(state);
       const body = makeBody("b" + s.nextId++, "player", cmd.material, cmd.x, cmd.y);
+      if (cmd.shape !== undefined) {
+        if (s.mode !== "workbench") return illegal(state, cmd, "tool-unavailable");
+        const shape = createShape(cmd, MATERIALS[cmd.material].density);
+        if (!shape) return illegal(state, cmd, "bad-shape");
+        Object.assign(body, shape);
+        if (body.shape === "gear" && Math.abs(body.w - body.h) > 1e-6) return illegal(state, cmd, "bad-shape");
+        const [west, south, east, north] = bounds(body);
+        if (west < 0 || south < 0 || east > s.chamber.w || north > s.chamber.h) return illegal(state, cmd, "out-of-bounds");
+      }
       s.bodies.push(body);
       s.movesUsed += 1;
       return ok(s, cmd, [{ type: "spawn", id: body.id, material: cmd.material, x: cmd.x, y: cmd.y }]);
@@ -202,7 +224,8 @@ export function applyCommand(state, cmd) {
       const a = state.bodies.find((b) => b.id === cmd.a);
       const b = state.bodies.find((b) => b.id === cmd.b);
       if (!a || !b || a.id === b.id) return illegal(state, cmd, "bad-bodies");
-      const jt = JOINT_TYPES[cmd.joint];
+      if (cmd.joint === "grab" && a.shape !== "figure" && b.shape !== "figure") return illegal(state, cmd, "tool-unavailable");
+      const jt = BENCH_JOINT_TYPES[cmd.joint];
       const dist = Math.hypot(a.x - b.x, a.y - b.y);
       if (!(dist <= jt.maxLength)) return illegal(state, cmd, "too-far");
       const s = clone(state);
@@ -211,6 +234,11 @@ export function applyCommand(state, cmd) {
         restLength: dist,
         stiffness: jt.stiffness || 0, damping: jt.damping || 0,
       };
+      if (cmd.joint === "hinge" || cmd.joint === "motor" || cmd.joint === "weld") {
+        const [ax, ay] = rotate((b.x - a.x) / 2, (b.y - a.y) / 2, -(a.angle || 0));
+        const [bx, by] = rotate((a.x - b.x) / 2, (a.y - b.y) / 2, -(b.angle || 0));
+        Object.assign(joint, { ax, ay, bx, by, relative: (b.angle || 0) - (a.angle || 0) });
+      }
       s.joints.push(joint);
       return ok(s, cmd, [{ type: "joint", id: joint.id, joint: cmd.joint, a: a.id, b: b.id }]);
     }
@@ -232,6 +260,18 @@ export function applyCommand(state, cmd) {
       }
       return illegal(state, cmd, "not-found");
     }
+    case "tool":
+      return applyBenchTool(state, cmd);
+    case "jostle": {
+      if (state.mode !== "workbench" || state.phase !== "run") return illegal(state, cmd, "tool-unavailable");
+      if (!finite(cmd.x) || !finite(cmd.y) || Math.abs(cmd.x) > 1 || Math.abs(cmd.y) > 1) return illegal(state, cmd, "bad-position");
+      const s = clone(state);
+      if (cmd.tool === "tilt") s.gravityX = cmd.x * 8;
+      else if (cmd.tool === "shake") {
+        for (const body of s.bodies) { body.vx += cmd.x * 5; body.vy += cmd.y * 5; }
+      } else return illegal(state, cmd, "tool-unavailable");
+      return { state: s, events: [], error: null };
+    }
     case "run": {
       if (state.phase === "run") return illegal(state, cmd, "already-running");
       if (state.phase !== "build") return illegal(state, cmd, "session-over");
@@ -251,6 +291,44 @@ export function applyCommand(state, cmd) {
   return { state, events: [], error: { code: "malformed", message: "unknown-command" } };
 }
 
+function applyBenchTool(state, cmd) {
+  if (state.mode !== "workbench" || state.phase !== "build") return illegal(state, cmd, "tool-unavailable");
+  const s = clone(state);
+  const at = s.bodies.findIndex((b) => b.id === cmd.target);
+  const body = s.bodies[at];
+  if (!body) return illegal(state, cmd, "not-found");
+  const events = [{ type: "tool", target: body.id }];
+  if (cmd.tool === "rocket") {
+    if (body.fuel) delete body.fuel;
+    else body.fuel = 90;
+  } else if (cmd.tool === "water") {
+    if (body.water || s.bodies.length > 56) return illegal(state, cmd, "tool-unavailable");
+    removeBody(s, events, at, "delete");
+    for (let i = 0; i < 8; i++) {
+      const drop = makeBody("b" + s.nextId++, "player", "glass", body.x + (i % 4 - 1.5) * 0.34, body.y + (i < 4 ? -0.2 : 0.2));
+      Object.assign(drop, { water: true, r: 0.17, mass: body.mass / 8, invMass: 8 / body.mass, restitution: 0.04 });
+      drop.x = Math.max(drop.r, Math.min(s.chamber.w - drop.r, drop.x));
+      drop.y = Math.max(drop.r, Math.min(s.chamber.h - drop.r, drop.y));
+      s.bodies.push(drop);
+    }
+  } else if (cmd.tool === "cutter") {
+    if (body.water || s.movesUsed >= s.spawnBudget) return illegal(state, cmd, "tool-unavailable");
+    const w = (body.w || 1) / 2, h = body.h || 1;
+    if (w < 0.4) return illegal(state, cmd, "bad-shape");
+    const [ox, oy] = rotate(w / 2, 0, body.angle || 0);
+    const piece = { shape: "box", w, h, angle: body.angle || 0 };
+    const left = { ...body, ...createShape(piece, MATERIALS[body.material].density), x: body.x - ox, y: body.y - oy };
+    const right = { ...left, id: "b" + s.nextId++, x: body.x + ox, y: body.y + oy };
+    delete right.fuel;
+    if ([left, right].some((part) => { const [l, d, r, u] = bounds(part); return l < 0 || d < 0 || r > s.chamber.w || u > s.chamber.h; })) return illegal(state, cmd, "out-of-bounds");
+    s.bodies.splice(at, 1, left, right);
+    s.movesUsed += 1;
+  } else if (["laser", "lens", "target"].includes(cmd.tool)) {
+    body.optic = body.optic === cmd.tool ? null : cmd.tool;
+  } else return illegal(state, cmd, "tool-unavailable");
+  return ok(s, cmd, events);
+}
+
 // ---------------------------------------------------------------- physics
 
 function removeBody(s, events, idx, eventType) {
@@ -265,7 +343,17 @@ function physicsStep(s, events) {
   const bodies = s.bodies;
 
   // gravity
-  for (const b of bodies) b.vy += g * DT;
+  for (const b of bodies) {
+    b.vy += g * DT;
+    if (s.gravityX) b.vx += s.gravityX * DT;
+    if (b.fuel > 0) {
+      const [fx, fy] = rotate(0, Math.max(18, Math.min(70, 28 * b.invMass)) * DT, b.angle || 0);
+      b.vx += fx; b.vy += fy;
+      b.fuel -= 1;
+    }
+    if (b.shape === "figure") b.spin = (b.spin || 0) * 0.87 - Math.sin(b.angle || 0) * 0.12;
+    if (b.spin) b.angle = Math.atan2(Math.sin((b.angle || 0) + b.spin * DT), Math.cos((b.angle || 0) + b.spin * DT));
+  }
 
   // spring forces
   for (const j of s.joints) {
@@ -298,10 +386,20 @@ function physicsStep(s, events) {
       const dx = b.x - a.x, dy = b.y - a.y;
       const rr = a.r + b.r;
       const d2 = dx * dx + dy * dy;
-      if (d2 >= rr * rr || d2 < 1e-12) continue;
-      const dist = Math.sqrt(d2);
-      const nx = dx / dist, ny = dy / dist;
-      const overlap = rr - dist;
+      let nx, ny, overlap;
+      if (a.shape || b.shape) {
+        const reach = (a.shape ? Math.hypot(a.w, a.h) / 2 : a.r) + (b.shape ? Math.hypot(b.w, b.h) / 2 : b.r);
+        if (d2 > reach * reach) continue;
+        meshGears(a, b);
+        const contact = shapeContact(a, b);
+        if (!contact) continue;
+        ({ nx, ny, overlap } = contact);
+      } else {
+        if (d2 >= rr * rr || d2 < 1e-12) continue;
+        const dist = Math.sqrt(d2);
+        nx = dx / dist; ny = dy / dist;
+        overlap = rr - dist;
+      }
       const invSum = a.invMass + b.invMass;
       // positional correction
       a.x -= nx * overlap * (a.invMass / invSum);
@@ -314,11 +412,14 @@ function physicsStep(s, events) {
       if (vn < 0) {
         const impact = -vn;
         if (impact > 6) {
-          if (a.material === "glass") shattered.push(a.id);
-          if (b.material === "glass") shattered.push(b.id);
+          if (a.material === "glass" && !a.water) shattered.push(a.id);
+          if (b.material === "glass" && !b.water) shattered.push(b.id);
         }
         const e = Math.min(a.restitution, b.restitution);
         const imp = (-(1 + e) * vn) / invSum;
+        if (s.mode === "workbench" && impact >= 0.25) {
+          events.push({ type: "part-impact", a: a.id, b: b.id, closingSpeed: impact, impulse: imp, tick: s.tick });
+        }
         a.vx -= imp * nx * a.invMass; a.vy -= imp * ny * a.invMass;
         b.vx += imp * nx * b.invMass; b.vy += imp * ny * b.invMass;
       }
@@ -327,7 +428,7 @@ function physicsStep(s, events) {
 
   // circle vs obstacle rects and walls
   const wallHit = (b, impact) => {
-    if (impact > 6 && b.material === "glass") shattered.push(b.id);
+    if (impact > 6 && b.material === "glass" && !b.water) shattered.push(b.id);
   };
   for (const b of bodies) {
     for (const o of s.level.obstacles || []) {
@@ -351,6 +452,14 @@ function physicsStep(s, events) {
     }
     // chamber walls: x in [0,W], y in [0,H]
     const W = s.chamber.w, H = s.chamber.h;
+    if (b.shape) {
+      const [west, south, east, north] = bounds(b);
+      if (west < 0) { b.x -= west; if (b.vx < 0) { wallHit(b, -b.vx); b.vx *= -b.restitution; } }
+      else if (east > W) { b.x += W - east; if (b.vx > 0) { wallHit(b, b.vx); b.vx *= -b.restitution; } }
+      if (south < 0) { b.y -= south; if (b.vy < 0) { wallHit(b, -b.vy); b.vy *= -b.restitution; } }
+      else if (north > H) { b.y += H - north; if (b.vy > 0) { wallHit(b, b.vy); b.vy *= -b.restitution; } }
+      continue;
+    }
     if (b.x < b.r) {
       b.x = b.r;
       if (b.vx < 0) { wallHit(b, -b.vx); b.vx = -b.vx * b.restitution; }
@@ -385,11 +494,13 @@ function physicsStep(s, events) {
       const a = s.bodies.find((x) => x.id === j.a);
       const b = s.bodies.find((x) => x.id === j.b);
       if (!a || !b) continue;
+      if (j.type === "hinge" || j.type === "weld" || j.type === "motor") { pivotJoint(a, b, j, DT, it === 0); continue; }
       const dx = b.x - a.x, dy = b.y - a.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 1e-9) continue;
       let target = null;
-      if (j.type === "pin") target = j.restLength;
+      if (j.type === "pin" || j.type === "grab") target = j.restLength;
+      else if (j.type === "rope" && dist > j.restLength) target = j.restLength;
       else if (j.type === "spring" && dist > JOINT_TYPES.spring.maxLength) target = JOINT_TYPES.spring.maxLength;
       if (target === null) continue;
       const diff = (dist - target) / dist;
@@ -397,6 +508,14 @@ function physicsStep(s, events) {
       const fa = a.invMass / invSum, fb = b.invMass / invSum;
       a.x += dx * diff * fa; a.y += dy * diff * fa;
       b.x -= dx * diff * fb; b.y -= dy * diff * fb;
+      if (j.type === "rope") {
+        const nx = dx / dist, ny = dy / dist;
+        const separating = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (separating > 0) {
+          a.vx += separating * nx * fa; a.vy += separating * ny * fa;
+          b.vx -= separating * nx * fb; b.vy -= separating * ny * fb;
+        }
+      }
     }
   }
 }
@@ -412,6 +531,7 @@ export function stepRun(state, ticks) {
   for (let n = 0; n < ticks && s.phase === "run"; n++) {
     s.tick += 1;
     physicsStep(s, events);
+    if (s.mode === "workbench") traceBenchBeams(s);
 
     // NaN guard
     for (let i = s.bodies.length - 1; i >= 0; i--) {
@@ -469,7 +589,7 @@ export function stepRun(state, ticks) {
   }
 
   if (s.phase !== "run") s.goals.status = s.phase === "won" ? "complete" : "failed";
-  s.events.push(...events);
+  if (s.mode !== "workbench") s.events.push(...events);
   return { state: s, events };
 }
 
@@ -488,6 +608,10 @@ export function stateHash(state) {
     movesUsed: state.movesUsed,
     invalidActions: state.invalidActions,
   };
+  if (state.mode === "workbench") {
+    canon.workbench = [quantize(state.gravityX || 0), state.bodies.map((body) => [body.fuel || 0, body.shape, body.w, body.h,
+      quantize(body.angle || 0), quantize(body.spin || 0), body.slope, !!body.water, body.optic, body.heat || 0])];
+  }
   const str = JSON.stringify(canon);
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {

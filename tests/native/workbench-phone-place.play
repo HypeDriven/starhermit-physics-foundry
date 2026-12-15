@@ -1,0 +1,44 @@
+# viewport 390x844@1
+ready
+until 600 =All modes
+touch =All modes
+until 180 =New scene
+touch =New scene
+until 180 Spawns left: 32 / 32
+touch =Box
+until 120 =Place at cursor (Enter)
+touch =Place at cursor (Enter)
+until 180 Spawns left: 31 / 32
+expect Steel box 1
+save workbench-phone-placed
+touch =Run (R)
+until 180 =Stop and edit
+touch =Shake
+until 120 u/s · Force
+expect Run peak:
+save workbench-phone-shaken
+touch =Stop and edit
+until 180 =Run (R)
+expect Last run peak:
+expect Parts · 1
+expect Pairs that collided · 0
+expect Steel box 1
+save workbench-phone-last-reading
+touch =Ball
+until 120 =Place at cursor (Enter)
+touch =Place at cursor (Enter)
+until 150 Spawns left: 30 / 32
+expect Steel ball 2
+save workbench-phone-two-placed
+touch =Run (R)
+until 180 =Stop and edit
+until 350 Pairs that collided · 1
+expect Run peak:
+expect Strongest impact: Steel box 1 / Steel ball 2
+touch =Stop and edit
+until 180 =Run (R)
+expect Last run peak:
+expect Parts · 2
+expect Pairs that collided · 1
+expect Strongest impact: Steel box 1 / Steel ball 2
+save workbench-phone-two-parts

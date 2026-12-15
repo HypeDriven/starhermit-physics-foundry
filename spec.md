@@ -1,6 +1,6 @@
 # Physics Foundry — Product and Game Specification
 
-**Document status:** running specification of the shipped game (StarHermit engine 1.55.0 script game, host API 1.55).
+**Document status:** running specification of the shipped game (StarHermit engine 1.62.0 script game, host API 1.62).
 **Game index:** 68  
 **Genre:** Physics sandbox  
 **Players:** 1 player; optional asynchronous score comparison  
@@ -61,6 +61,8 @@ No required score; optional engineering challenges validate creations. Results s
 Every transition has one owner and an explicit reason. Backgrounding pauses solo simulation. In hosted play, the authoritative clock continues where rules require it, while the returning client receives a fresh snapshot and a concise “while you were away” summary.
 
 ## 3. Interaction and user-interface design
+
+Workbench lets players draw a box, ramp, or blob, or place the selected part at the cursor. After each button or keyboard placement, the cursor moves to a clear spot directly above the part when one is available, then falls back to the nearest clear grid spot. On compact screens, the placement button sits above the Parts controls so players can see the new part and the updated spawn count before running the chamber. During a run, horizontal drags tilt the chamber and vertical drags shake it. The Workbench shows recent speed and force alongside the peaks for the entire run. The count of distinct pairs that collided stays visible after the parts come to rest. The strongest impact names the two parts and shows their closing speed and collision impulse in N·s. When the run stops, the tray shows its peaks, the number of starting parts, and the final collision count. Wall hits and resting contacts do not count as collisions between parts. The Scene tab saves a local layout or copies the scene data for another player to paste and run.
 
 ### Information hierarchy
 
@@ -204,7 +206,7 @@ Changing level swaps the assets live (materials, canvas textures, sphere geometr
 ## 6. StarHermit integration
 
 ### Packaging and launch
-- `starhermit.txt`: `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.55.0`, `engine.minor=55`, capabilities platform, storage, clipboard; `control.*` and `engine.gamepad.*` for every action; server=score-script.js.
+- `starhermit.txt`: `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.62.0`, `engine.minor=62`, capabilities platform, storage, clipboard; `control.*` and `engine.gamepad.*` for every action; server=score-script.js.
 - `npm run package` writes the web loader `index.html` and `starhermit-files.json` (`starhermit package --web .`); `.starhermitignore` leaves out tests/, tools/, server.js, docs and data/. Re-run after every change.
 
 ### Identity, saves, preferences, controls
@@ -294,9 +296,9 @@ The string tables include complete regional variants for `fr-BE`, `de-BE`, `en-S
 
 <!-- regional-localization:end -->
 
-## Engine 1.55.0
+## Engine 1.62.0
 
-Browser play uses the StarHermit 1.55.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+Browser play uses the StarHermit 1.62.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 Browser rendering uses the engine's asynchronous pipeline creation so newly encountered materials do not stall the page. Native play retains the engine's synchronous pipeline behavior.
 
@@ -304,4 +306,4 @@ Higher graphics tiers use native per-object motion blur for moving pieces and ef
 
 On engine 1.53.0 and later, browser play through WebGL 2 compiles a frame's shader programs together and holds that frame until they are linked, blends skinned meshes in one pass, reuses the window pass's depth, and uses a hardware WebGL 2 context when WebGPU's adapter is software.
 
-On engine 1.55.0 (host API minor 55), slow devices get the engine's resolution and quality budget at the lowest graphics levels.
+On engine 1.55.0 and later (now 1.62.0, host API minor 62), slow devices get the engine's resolution and quality budget at the lowest graphics levels.

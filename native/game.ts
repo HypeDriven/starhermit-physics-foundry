@@ -14,29 +14,37 @@ export interface Target { x: number; y: number; r: number }
 export interface LessonStep { text: string; requireCommand: { type: string; material?: string; joint?: string } }
 export interface Level {
   id: string; version: number; name: string; mode: string; seed: number; theme: string; difficulty: number;
-  timeLimitTicks: number; spawnBudget: number; allowedMaterials: string[]; allowedJoints: string[];
+  timeLimitTicks: number | null; spawnBudget: number; allowedMaterials: string[]; allowedJoints: string[];
   payloads: { material: string; x: number; y: number }[]; targets: Target[]; obstacles: Rect2[]; hazards: Rect2[];
   par: { spawns: number; timeTicks: number }; intro: string; mechanicsIntroduced: string[]; gravity?: number;
   steps?: LessonStep[]; tutorialFlags?: { mastery?: boolean };
 }
-export interface Body { id: string; kind: "payload" | "player"; material: string; x: number; y: number; vx: number; vy: number; r: number }
+export interface Body {
+  id: string; kind: "payload" | "player"; material: string; x: number; y: number; vx: number; vy: number; r: number; mass: number;
+  fuel?: number; shape?: string; w?: number; h?: number; angle?: number; slope?: number; water?: boolean; optic?: string; heat?: number;
+}
 export interface Joint { id: string; type: string; a: string; b: string; restLength: number }
-export interface GameEvent { type: string; id?: string; material?: string; x?: number; y?: number; a?: string; b?: string; target?: string; kind?: string; joint?: string; tick?: number }
+export interface GameEvent { type: string; id?: string; material?: string; x?: number; y?: number; a?: string; b?: string; target?: string; kind?: string; joint?: string; tick?: number; closingSpeed?: number; impulse?: number }
 export interface State {
   level: Level; phase: "build" | "run" | "won" | "lost"; tick: number; bodies: Body[]; joints: Joint[]; spawnBudget: number; movesUsed: number;
   invalidActions: number; runStartTick: number | null; goals: { delivered: number; total: number; status: string }; terminalReason: string | null;
-  seed: number; mode: string;
+  seed: number; mode: string; gravityX?: number; beams?: { x: number; y: number; endX: number; endY: number }[];
 }
 export interface Legal { type: string; material?: string; joint?: string; ok: boolean; reason?: string }
 export interface Score { components: { goal: number; timeBonus: number; materialEfficiency: number; spawnEfficiency: number; invalidPenalty: number }; total: number }
-export interface Command { type: string; material?: string; joint?: string; x?: number; y?: number; a?: string; b?: string; target?: string; id?: string }
+export interface Command {
+  type: string; material?: string; joint?: string; x?: number; y?: number; a?: string; b?: string; target?: string; id?: string; tool?: string;
+  shape?: string; w?: number; h?: number; angle?: number; slope?: number;
+}
 export interface CommandResult { state: State; events: GameEvent[]; error: { code: string; message: string } | null }
 export interface SessionEvent { type: string; cmd?: Command; events?: GameEvent[]; error?: { code: string; message: string }; state: State; reason?: string; score?: Score }
 export interface Session {
   readonly state: State; readonly paused: boolean; readonly canUndo: boolean; readonly sessionId: string;
+  readonly commandLog: Command[];
   on(fn: (e: SessionEvent) => void): () => void;
   legal(): Legal[]; score(): Score; hash(): string;
   setPaused(v: boolean): void;
+  stopBench(): void;
   dispatch(cmd: Command): CommandResult;
   undo(): { ok: boolean; reason?: string; undone?: Command };
   step(ticks: number): { state: State; events: GameEvent[] };
@@ -57,7 +65,7 @@ export interface RunRecord { levelId: string; won: boolean; total: number; moves
 
 interface RulesApi {
   CHAMBER: { w: number; h: number }; DT: number; BALL_RADIUS: number;
-  MATERIALS: Record<string, Material>; JOINT_TYPES: Record<string, JointType>;
+  MATERIALS: Record<string, Material>; JOINT_TYPES: Record<string, JointType>; BENCH_JOINT_TYPES: Record<string, JointType>;
   makeRng(seed: number): { next(): number; int(lo: number, hi: number): number };
 }
 interface ContentApi {

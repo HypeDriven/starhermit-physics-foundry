@@ -13,6 +13,7 @@ import {
   createSession, applyCommand, stepRun, legalActions, scoreBreakdown,
   stateHash, serializeState,
 } from "./rules.js";
+import { BENCH_EDIT_LIMIT } from "./workbench.js";
 
 const HASH_INTERVAL = 300; // ticks between recorded state hashes
 
@@ -35,6 +36,7 @@ export function createGameSession({ level, seed, mode }) {
   let undoStack = [];      // build-phase commands eligible for undo
   let paused = false;
   let nextHashTick = HASH_INTERVAL;
+  let benchRunStart = null;
 
   const listeners = new Set();
 
@@ -67,6 +69,13 @@ export function createGameSession({ level, seed, mode }) {
     get stateHashes() { return hashLog.slice(); },
     get canUndo() { return state.phase === "build" && undoStack.length > 0; },
 
+    stopBench() {
+      if (!benchRunStart) return;
+      state = benchRunStart;
+      benchRunStart = null;
+      paused = false;
+    },
+
     on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
 
     legal() { return legalActions(state); },
@@ -88,6 +97,10 @@ export function createGameSession({ level, seed, mode }) {
       }
       cmdCounter += 1;
       const full = { ...cmd, id: sessionId + "-" + cmdCounter };
+      const bench = state.mode === "workbench";
+      if (bench && state.phase === "build" && full.type !== "run" && commandLog.length >= BENCH_EDIT_LIMIT) {
+        return { state, events: [], error: { code: "illegal", message: "bench-edit-limit" } };
+      }
       const res = applyCommand(state, full);
       if (res.error) {
         // rules count invalid actions in the returned state; failed commands
@@ -97,14 +110,19 @@ export function createGameSession({ level, seed, mode }) {
         return res;
       }
       const wasBuild = state.phase === "build";
+      if (bench && full.type === "run") benchRunStart = state;
+      if (bench && full.type === "reset") {
+        commandLog.length = 0;
+        benchRunStart = null;
+      }
       state = res.state;
-      commandLog.push(full);
+      if (!bench || ["spawn", "joint", "delete", "tool"].includes(full.type)) commandLog.push(full);
       if (full.type === "reset") {
         undoStack = [];
         nextHashTick = HASH_INTERVAL;
-      } else if (wasBuild && ["spawn", "joint", "delete"].includes(full.type)) {
+      } else if (wasBuild && ["spawn", "joint", "delete", "tool"].includes(full.type)) {
         undoStack.push(full);
-      } else if (full.type === "run") {
+      } else if (full.type === "run" && !bench) {
         undoStack = []; // build history is frozen once the sim starts
       }
       emit({ type: "command", cmd: full, events: res.events, state });
@@ -128,7 +146,7 @@ export function createGameSession({ level, seed, mode }) {
       const res = stepRun(state, ticks);
       if (res.state !== state) {
         state = res.state;
-        while (state.tick >= nextHashTick) {
+        while (state.mode !== "workbench" && state.tick >= nextHashTick) {
           hashLog.push({ tick: nextHashTick, hash: stateHash(state) });
           nextHashTick += HASH_INTERVAL;
         }

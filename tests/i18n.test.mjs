@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { LEARN_LESSONS, JOURNEY_LEVELS, CHALLENGE_LEVELS, ACHIEVEMENTS, dailyLevel } from "../src/content.js";
-import { MATERIALS, JOINT_TYPES } from "../src/rules.js";
+import { BENCH_JOINT_TYPES, MATERIALS, JOINT_TYPES } from "../src/rules.js";
 
 const NATIVE = new URL("../native/", import.meta.url);
 const STRINGS = JSON.parse(readFileSync(new URL("../assets/strings.json", import.meta.url), "utf8"));
@@ -63,6 +63,17 @@ test("every used key exists in every translated locale with matching placeholder
 test("complete en-GB catalog uses canonical English keys", () => {
   assert.deepEqual(Object.keys(STRINGS["en-GB"]).sort(), Object.keys(STRINGS["en-US"]).sort(),
     "the complete British English catalog matches the canonical key set");
+});
+
+test("Workbench supplies English fallback text for its controls and joints", () => {
+  const fromSource = ["main.ts", "screens.ts"].flatMap((file) =>
+    [...readFileSync(new URL(file, NATIVE), "utf8").matchAll(/\bworkbenchText\("([^"\n]+)"/g)].map((match) => match[1]));
+  const keys = [...fromSource, ...Object.values(BENCH_JOINT_TYPES).map((joint) => joint.name)];
+  const packaged = JSON.parse(readFileSync(new URL("../assets/l10n/strings/en-US.json", import.meta.url), "utf8"));
+  for (const key of keys) {
+    assert.equal(STRINGS["en-US"][key], key);
+    assert.equal(packaged[key], key);
+  }
 });
 
 test("the tables keep their translations and symbolic keys", () => {

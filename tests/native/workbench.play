@@ -1,0 +1,34 @@
+# viewport 1280x800@1
+until 600 Daily challenge
+click =All modes
+until 180 New scene
+click =New scene
+until 300 Workbench
+frames 10
+click =Box
+frames 5
+click =Place at cursor (Enter)
+until 180 Steel box 1
+click =Scene
+frames 5
+click =Save scene
+until 180 Scene saved on this device
+click =Run (R)
+until 180 Stop and edit
+click =Motion graph
+until 180 Speed and force over the last six seconds
+click =Shake
+click =Tilt right
+frames 40
+save workbench-run
+click =Stop and edit
+until 180 Steel box 1
+click =Pause (Esc)
+until 180 Resume
+click =Leave chamber
+until 180 All modes
+click =All modes
+until 180 Load saved scene
+click =Load saved scene
+until 180 Steel box 1
+save workbench-restored

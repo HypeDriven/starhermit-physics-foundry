@@ -1,0 +1,58 @@
+# viewport 1280x800@1
+ready
+until 600 Daily challenge
+click =All modes
+until 180 New scene
+click =New scene
+until 300 Workbench
+click =Box
+swipe 420 340 478 398 18
+until 180 Steel box 1
+click =Ramp
+swipe 550 426 626 367 18
+until 180 Steel ramp 2
+click =Blob
+swipe 728 338 797 399 18
+until 180 Steel blob 3
+save workbench-drawn
+click =Scene
+click =Save scene
+until 180 Scene saved on this device
+click =Copy scene
+until 180 Scene copied
+click =Run (R)
+until 180 Stop and edit
+click =Motion graph
+until 180 Speed and force over the last six seconds
+swipe 700 428 495 428 20
+frames 20
+swipe 620 520 620 335 16
+frames 30
+save workbench-gestures
+click =Stop and edit
+until 180 Steel blob 3
+click =Pause (Esc)
+until 180 Resume
+click =Leave chamber
+until 180 All modes
+click =All modes
+until 180 Load saved scene
+click =Load saved scene
+until 180 Steel blob 3
+expect Steel box 1
+expect Steel ramp 2
+save workbench-restored-parts
+click =Pause (Esc)
+until 180 Resume
+click =Leave chamber
+until 180 All modes
+click =All modes
+until 180 Paste scene
+click =Paste scene
+until 180 Scene data
+type {ime {}"format":"physics-foundry-scene","version":1,"edits":[{ime {}"type":"spawn","material":"rubber","x":8,"y":5,"shape":"box","w":2,"h":2,"angle":0}]}
+click =Open scene
+until 180 Rubber box 1
+click =Run (R)
+until 180 Stop and edit
+save workbench-imported

@@ -6,8 +6,8 @@
 // (at most 2×) and the textures held to the level's maximum. The runtime owns
 // the rest of what the old Graphics panel did: Auto and the level choice,
 // render scale and the pixel-ratio cap, adaptive resolution, the frame-rate
-// limit and readout. The old panel's per-effect overrides are not offered
-// (the runtime's Options choose a level).
+// limit and readout. StarHermit 1.56 applies Custom effect overrides to
+// the rendered frame and selects the initial level and scale in Auto.
 import { levelSettings, type GraphicsLevel, type LevelSettings, type QualityTier } from "starhermit:engine";
 import type { AntialiasMode } from "starhermit:scene";
 

@@ -36,15 +36,17 @@ import { frame } from "starhermit:engine";
 import { bindings, requestRebind } from "starhermit:input";
 import * as draw from "starhermit:draw";
 import * as ui from "starhermit:ui";
-import { Content, Rules, type Level } from "./game.ts";
-import { N, S, T, levelName } from "./i18n.ts";
+import { SCENE_TEXT_LIMIT } from "../src/workbench.js";
+import { Content, Rules, type Body, type Level } from "./game.ts";
+import { N, S, T, T as workbenchText, levelName } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import * as render from "./render.ts";
 import {
   app, backFromHelp, building, closeSettings, copyInvite, deleteSelected, doRun, doUndo, fresh, goTitle, hudRects, later,
   leaderboardLine, leaveChamber, moveCursor, nextJourneyIndex, nextLesson, openHelp, openModes, openProgression, openScores,
   openSettings, pauseGame, quickPlay, replayTutorial, restartChamber, restartCurrent, resumeGame, selectMaterial, selectMode,
-  signIn, startDaily, startJourney, startLearn, startLevel, terminalText, today, toggleJoint, trySpawn, view,
+  signIn, startDaily, startJourney, startLearn, startLevel, terminalText, today, toggleJoint, view,
+  benchScene, benchTool, hasSavedBench, importScene, jostle, openSceneImport, placeAtCursor, setBenchShape, stopWorkbench,
 } from "./main.ts";
 import { token } from "./style.ts";
 
@@ -229,6 +231,15 @@ function pagePaint(cv: { x: number; y: number; w: number; h: number }): void {
   paint("page-b", 0, v.y + v.height, f.width, f.height - v.y - v.height, (r) => draw.rect(r.x, r.y, r.width, r.height, bg));
   paint("page-l", 0, v.y, v.x, v.height, (r) => draw.rect(r.x, r.y, r.width, r.height, bg));
   paint("page-r", v.x + v.width, v.y, f.width - v.x - v.width, v.height, (r) => draw.rect(r.x, r.y, r.width, r.height, bg));
+  if (app.benchStroke.length > 1) {
+    paint("bench-stroke", v.x, v.y, v.width, v.height, () => {
+      for (let i = 1; i < app.benchStroke.length; i++) {
+        const a = app.benchStroke[i - 1]!, b = app.benchStroke[i]!;
+        const from = render.worldToScreen(a.x, a.y), to = render.worldToScreen(b.x, b.y);
+        draw.line(from.x, from.y, to.x, to.y, "#7fd8ff", 3);
+      }
+    });
+  }
 }
 /** A .pf-rail panel at a logical rectangle; its content scrolls when taller. */
 function railBox(id: string, x: number, y: number, w: number, h: number, build: (inner: number) => void): void {
@@ -252,14 +263,16 @@ function fmtTime(ticks: number): string {
 /** .pf-rail-left: the objective, delivered, spawns left, time left, phase, the error line, Pause and Help. */
 function statusRail(w: number, compact: boolean, L: Layout): void {
   const s = app.session!, st = s.state, level = app.level!;
-  para(T(st.goals.total > 1 ? "{level} — deliver {n} payloads" : "{level} — deliver 1 payload", { level: levelName(level), n: st.goals.total }), w, "objective", "hud-objective");
+  const bench = app.mode === "workbench";
+  para(bench ? workbenchText("Workbench") : T(st.goals.total > 1 ? "{level} — deliver {n} payloads" : "{level} — deliver 1 payload", { level: levelName(level), n: st.goals.total }), w, "objective", "hud-objective");
   const lines: [string, string, string][] = [
-    [T("Delivered: {done} / {total}", { done: st.goals.delivered, total: st.goals.total }), "hud-line", "hud-progress"],
     [T("Spawns left: {left} / {total}", { left: st.spawnBudget - st.movesUsed, total: st.spawnBudget }), "hud-line", "hud-budget"],
   ];
-  if (st.phase === "run" && st.runStartTick !== null) {
+  if (!bench) lines.unshift([T("Delivered: {done} / {total}", { done: st.goals.delivered, total: st.goals.total }), "hud-line", "hud-progress"]);
+  if (st.phase === "run" && st.runStartTick !== null && level.timeLimitTicks !== null) {
     lines.push([T("Time left: {time}", { time: fmtTime(level.timeLimitTicks - (st.tick - st.runStartTick)) }), "hud-time", "hud-time"]);
   }
+  if (bench && st.phase === "run") lines.push([workbenchText("Elapsed: {time}", { time: fmtTime(st.tick) }), "hud-time", "hud-time"]);
   lines.push([T(s.paused ? "Phase: {phase} (paused)" : "Phase: {phase}", { phase: T(`phase.${st.phase}`) }), "hud-phase", "hud-phase"]);
   const btns: Btn[] = [
     { id: "btn-hud-pause", text: T("Pause (Esc)"), style: "btn-secondary", act: pauseGame, disabled: app.resultsAt !== null },
@@ -288,6 +301,29 @@ function trayRail(w: number, L: Layout): void {
   for (const a of s.legal()) legal[`${a.type}:${a.material ?? a.joint ?? ""}`] = a;
   const build = building() && app.resultsAt === null;
   const full = !L.wide && !L.land; // compact: buttons stretch across the row
+  const bench = app.mode === "workbench";
+  const spawnLabel = bench ? workbenchText("Place at cursor (Enter)") : T("Spawn at cursor (Enter)");
+  const spawnButton = (): void => button({
+    id: "btn-spawn", text: spawnLabel, style: "btn-primary", width: w, disabled: !build,
+    act: placeAtCursor,
+    content: () => ui.column("spawn-label", () => para(spawnLabel, w - 34, "on-accent"), { width: w - 34, align: "center" }),
+  });
+  if (bench && !build) { benchRunTray(w); return; }
+  if (bench) {
+    flow("bench-edit", [
+      { id: "btn-run", text: T("Run (R)"), style: "btn-go", act: doRun },
+      { id: "btn-undo", text: T("Undo (U)"), disabled: !s.canUndo, act: doUndo },
+      { id: "btn-delete", text: T("Delete selected (Del)"), disabled: !app.selectedBody, act: deleteSelected },
+    ], w, 6, true);
+    benchMotionReading(w, true);
+    const tabs = [["parts", workbenchText("Parts")], ["links", workbenchText("Links")], ["tools", workbenchText("Tools")], ["scene", workbenchText("Scene")]] as const;
+    flow("bench-tabs", tabs.map(([id, label]) => ({ id: `bench-tab-${id}`, text: label, selected: app.benchTab === id, act: () => {
+      app.benchTab = id;
+      if (id !== "parts") setBenchShape(null);
+    } })), w, 6, true);
+    if (app.benchTab !== "parts") { benchBuildTray(w); return; }
+    if (!L.wide) spawnButton();
+  }
   // materials
   const mats: Btn[] = level.allowedMaterials.map((m, i) => {
     const name = `${T(Rules.MATERIALS[m]!.name)} (${i + 1})`;
@@ -302,18 +338,16 @@ function trayRail(w: number, L: Layout): void {
     };
   });
   flow("tray-mats", mats, w, 8, full || L.land);
-  button({ id: "btn-spawn", text: T("Spawn at cursor (Enter)"), style: "btn-primary", width: w, disabled: !build, act: () => trySpawn(app.cursor.x, app.cursor.y),
-    content: () => para(T("Spawn at cursor (Enter)"), w - 34, "on-accent") });
-  const acts: Btn[] = [];
-  for (const j of level.allowedJoints) {
-    acts.push({ id: `btn-joint-${j}`, text: `${T(Rules.JOINT_TYPES[j]!.name)} (J)`, selected: app.jointMode && app.joint === j, disabled: !build, act: () => toggleJoint(j) });
+  if (bench) {
+    const shapes = [[null, workbenchText("Ball")], ["box", workbenchText("Box")], ["ramp", workbenchText("Ramp")], ["blob", workbenchText("Blob")], ["gear", workbenchText("Gear")], ["figure", workbenchText("Character")]] as const;
+    flow("bench-parts", shapes.map(([id, name]) => ({ id: `bench-part-${id ?? "ball"}`, text: name, selected: app.benchShape === id && !app.jointMode,
+      act: () => setBenchShape(id) })), w, 6, true);
+    const shape = app.benchShape;
+    if (shape === "box" || shape === "ramp" || shape === "blob") para(workbenchText("Drag across the chamber to draw."), w, "card-text");
+    else if (shape) para(workbenchText("Tap the chamber to place the part."), w, "card-text");
   }
-  acts.push(
-    { id: "btn-delete", text: T("Delete selected (Del)"), disabled: !build || !app.selectedBody, act: deleteSelected },
-    { id: "btn-undo", text: T("Undo (U)"), disabled: !s.canUndo || app.resultsAt !== null, act: doUndo },
-    { id: "btn-run", text: build ? T("Run (R)") : T("Running…"), style: "btn-go", disabled: !build, act: doRun },
-  );
-  flow("tray-acts", acts, w, 8, full || L.land);
+  if (!bench || L.wide) spawnButton();
+  if (!bench) normalBuildTray(w, build, full || L.land);
   // the cursor pad: a d-pad (one row on phones and short landscape)
   const pad = (id: string, glyph: string, name: string, dx: number, dy: number): Btn => ({
     id, text: glyph, name: T(name), style: "btn", width: 48, act: () => moveCursor(dx, dy),
@@ -329,6 +363,96 @@ function trayRail(w: number, L: Layout): void {
     }, { spacing: 8, width: w });
   }
 }
+function normalBuildTray(w: number, build: boolean, stretch: boolean): void {
+  const s = app.session!, level = app.level!;
+  const acts: Btn[] = [];
+  for (const j of level.allowedJoints) {
+    acts.push({ id: `btn-joint-${j}`, text: `${T(Rules.JOINT_TYPES[j]!.name)} (J)`, selected: app.jointMode && app.joint === j, disabled: !build, act: () => toggleJoint(j) });
+  }
+  acts.push(
+    { id: "btn-delete", text: T("Delete selected (Del)"), disabled: !build || !app.selectedBody, act: deleteSelected },
+    { id: "btn-undo", text: T("Undo (U)"), disabled: !s.canUndo || app.resultsAt !== null, act: doUndo },
+    { id: "btn-run", text: build ? T("Run (R)") : T("Running…"), style: "btn-go", disabled: !build, act: doRun },
+  );
+  flow("tray-acts", acts, w, 8, stretch);
+}
+function benchBuildTray(w: number): void {
+  if (app.benchTab === "links") {
+    flow("bench-links", app.level!.allowedJoints.map((j) => ({
+      id: `btn-joint-${j}`, text: workbenchText(Rules.BENCH_JOINT_TYPES[j]!.name), selected: app.jointMode && app.joint === j, act: () => toggleJoint(j),
+    })), w, 6, true);
+    para(workbenchText("Pick a link, then select two parts."), w, "card-text");
+  } else if (app.benchTab === "scene") {
+    flow("bench-scene", [
+      { id: "bench-save", text: workbenchText("Save scene"), act: () => benchScene("save") },
+      { id: "bench-copy", text: workbenchText("Copy scene"), act: () => benchScene("copy") },
+    ], w, 8, true);
+  } else {
+    const selected = app.session?.state.bodies.find((body) => body.id === app.selectedBody);
+    const tools = [
+      ["rocket", selected?.fuel ? workbenchText("Remove rocket") : workbenchText("Attach rocket")], ["water", workbenchText("Turn into water")], ["cutter", workbenchText("Cut in two")],
+      ["laser", workbenchText("Laser")], ["lens", workbenchText("Lens")], ["target", workbenchText("Heat target")],
+    ] as const;
+    flow("bench-tools", tools.map(([id, name]) => ({ id: `bench-${id}`, text: name, disabled: !selected, selected: selected?.optic === id,
+      act: () => benchTool(id) })), w, 6, true);
+    para(workbenchText("Select a part in the chamber to use a tool."), w, "card-text");
+  }
+}
+function benchRunTray(w: number): void {
+  flow("bench-run", [
+    { id: "bench-stop", text: workbenchText("Stop and edit"), style: "btn-go", act: stopWorkbench },
+    { id: "bench-graph", text: workbenchText("Motion graph"), selected: app.benchGraph, act: () => { app.benchGraph = !app.benchGraph; } },
+  ], w, 8, true);
+  benchMotionReading(w);
+  if (app.benchGraph) motionGraph(w);
+  flow("bench-gravity", [
+    { id: "bench-left", text: workbenchText("Tilt left"), act: () => jostle("tilt", -1), selected: (app.session?.state.gravityX ?? 0) < 0 },
+    { id: "bench-level", text: workbenchText("Level chamber"), act: () => jostle("tilt", 0), selected: !app.session?.state.gravityX },
+    { id: "bench-right", text: workbenchText("Tilt right"), act: () => jostle("tilt", 1), selected: (app.session?.state.gravityX ?? 0) > 0 },
+    { id: "bench-shake", text: workbenchText("Shake"), act: () => jostle("shake", 0, 1) },
+  ], w, 8, true);
+  para(workbenchText("Drag sideways to tilt or up and down to shake."), w, "card-text");
+}
+function benchMotionReading(w: number, wasStopped = false): void {
+  const reading = app.benchReading;
+  if (!reading) return;
+  const values = { speed: reading.speed.toFixed(1), force: reading.force.toFixed(1) };
+  const label = wasStopped ? workbenchText("Last run peak: {speed} u/s · {force} N", values)
+    : workbenchText("Speed {speed} u/s · Force {force} N", values);
+  para(label, w, "hud-line", "bench-motion-reading");
+  if (!wasStopped) {
+    const peak = { speed: app.benchRunPeak.speed.toFixed(1), force: app.benchRunPeak.force.toFixed(1) };
+    para(workbenchText("Run peak: {speed} u/s · {force} N", peak), w, "hud-line", "bench-motion-peak");
+  }
+  const impacts = `${workbenchText("Pairs that collided")} · ${app.benchImpactPairs.size}`;
+  const parts = wasStopped ? `${workbenchText("Parts")} · ${app.benchRunParts}   |   ` : "";
+  para(parts + impacts, w, "hud-line", "bench-run-parts");
+  const hit = app.benchImpact;
+  if (hit) {
+    const first = playerPartName(hit.first.body, hit.first.number);
+    const second = playerPartName(hit.second.body, hit.second.number);
+    const measures = `${hit.closingSpeed.toFixed(1)} u/s · ${hit.impulse.toFixed(1)} N·s`;
+    para(`${workbenchText("Strongest impact")}: ${first} / ${second} · ${measures}`, w, "hud-line", "bench-strongest-impact");
+  }
+}
+function motionGraph(w: number): void {
+  const samples = app.benchMotion;
+  const speed = Math.max(1, ...samples.map((p) => p.speed));
+  const force = Math.max(1, ...samples.map((p) => p.force));
+  ui.widget(workbenchText("Speed and force over the last six seconds"), { role: "image", size: { width: w, height: 56 }, draw: (r) => {
+    draw.rect(r.x, r.y, r.width, r.height, "#151b26");
+    const plot = (key: "speed" | "force", max: number, color: string): void => {
+      for (let i = 1; i < samples.length; i++) {
+        const x = r.x + r.width * (60 - samples.length + i) / 60;
+        const y = (n: number): number => r.y + r.height - 2 - samples[n]![key] / max * (r.height - 4);
+        draw.line(x - r.width / 60, y(i - 1), x, y(i), color, 2);
+      }
+    };
+    plot("speed", speed, "#7fd8ff");
+    plot("force", force, "#ffb066");
+  } });
+  para(workbenchText("Blue speed · Orange force"), w, "card-text");
+}
 function lessonBox(w: number, level: Level): void {
   const steps = level.steps!;
   ui.column("lesson-box", () => {
@@ -341,19 +465,26 @@ function lessonBox(w: number, level: Level): void {
     }
   }, { style: "lesson", width: w, spacing: 6 });
 }
+function playerPartName(body: Body, n: number): string {
+  const material = T(Rules.MATERIALS[body.material]!.name);
+  return body.shape || body.water
+    ? workbenchText("{material} {part} {n}", { material, part: workbenchText(body.shape ?? "water drop"), n })
+    : T("{material} ball {n}", { material, n });
+}
 /** Every body as a named target over its disc (the DOM equivalent of picking it). */
 function bodyTargets(): void {
   const s = app.session;
   if (!s || s.state.phase !== "build" || app.overlay || app.resultsAt !== null) return;
-  const r = 0.5 * render.pixelsPerUnit();
   let n = 0;
   for (const b of s.state.bodies) {
     const p = render.bodyScreen(b.id);
-    const mat = T(Rules.MATERIALS[b.material]!.name);
-    const name = b.kind === "payload" ? T("{material} payload {n}", { material: mat, n: Number(b.id.slice(1)) + 1 })
-      : T("{material} ball {n}", { material: mat, n: ++n });
+    const name = b.kind === "payload"
+      ? T("{material} payload {n}", { material: T(Rules.MATERIALS[b.material]!.name), n: Number(b.id.slice(1)) + 1 })
+      : playerPartName(b, ++n);
     if (!p || p.x < view.x || p.y < view.y || p.x > view.x + view.width || p.y > view.y + view.height) continue;
-    ui.target(name + (app.selectedBody === b.id ? T(", selected") : ""), { x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r }, { role: "button" });
+    const scale = render.pixelsPerUnit();
+    const rx = (b.w ? b.w / 2 : b.r) * scale, ry = (b.h ? b.h / 2 : b.r) * scale;
+    ui.target(name + (app.selectedBody === b.id ? T(", selected") : ""), { x: p.x - rx, y: p.y - ry, width: 2 * rx, height: 2 * ry }, { role: "button" });
   }
 }
 
@@ -520,6 +651,22 @@ const MODE_DEFS = [
 ];
 function modesScreen(w: number): void {
   para(T("Choose a mode"), w, "h2", "modes-h");
+  para(workbenchText("Workbench"), w, "h3");
+  para(workbenchText("Build and run your own scene without a delivery goal."), w, "text");
+  flow("bench-open", [
+    { id: "mode-workbench", text: workbenchText("New scene"), style: "btn-primary", act: () => selectMode("workbench") },
+    { id: "bench-load", text: workbenchText("Load saved scene"), disabled: !hasSavedBench(), act: () => benchScene("load") },
+    { id: "bench-paste", text: workbenchText("Paste scene"), act: openSceneImport },
+  ], w, 8);
+  if (app.sceneDraft !== null) {
+    const text = ui.id("bench-scene-text").textField(workbenchText("Scene data"), app.sceneDraft, {
+      maxChars: SCENE_TEXT_LIMIT, width: Math.min(w, 420), placeholder: workbenchText("Paste the copied scene here"),
+    });
+    if (text !== app.sceneDraft) { app.sceneDraft = text; app.sceneError = false; }
+    if (app.sceneError) para(workbenchText("Enter valid Physics Foundry scene data."), w, "error");
+    button({ id: "bench-open-import", text: workbenchText("Open scene"), act: importScene, disabled: !app.sceneDraft });
+    if (app.sceneDraft && ui.submitted("bench-scene-text")) later(importScene);
+  }
   cardGrid("mode-grid", MODE_DEFS.length, w, 200, 12, (i, cw) => {
     const m = MODE_DEFS[i]!;
     cardButton(`mode-${m.id}`, T(m.name), [T(m.desc)], cw, () => selectMode(m.id), app.setup === m.id);

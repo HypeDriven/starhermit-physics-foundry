@@ -24,9 +24,12 @@ import { clipboard, frame, levelSettings, onFixedUpdate, onPreferencesChange, on
 import { onAction, onPointerButton, onPointerMove, onTouch, vibrate } from "starhermit:input";
 import * as ui from "starhermit:ui";
 import { onSessionEnded, requestSignIn } from "starhermit:platform";
-import { Content, Progress, Rules, createGameSession, type Level, type Score, type Session, type SessionEvent } from "./game.ts";
+import { storage } from "starhermit:storage";
+import { bounds, interpretStroke } from "../src/bench-geometry.js";
+import { BENCH_LEVEL, decodeScene, encodeScene, motionSample } from "../src/workbench.js";
+import { Content, Progress, Rules, createGameSession, type Body, type Command, type Level, type Score, type Session, type SessionEvent } from "./game.ts";
 import * as audio from "./audio.ts";
-import { S, T, levelName, reasonText } from "./i18n.ts";
+import { S, T, T as workbenchText, levelName, reasonText } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import { lookFor } from "./quality.ts";
 import * as render from "./render.ts";
@@ -35,11 +38,13 @@ import { applyTokens, initStyles } from "./style.ts";
 
 const { w: CW, h: CH } = Rules.CHAMBER;
 export type ScreenName = "title" | "modes" | "progression" | "help" | "scores" | "results";
-export interface Ctx { practice?: boolean; lessonIndex?: number; daily?: string }
+export interface Ctx { practice?: boolean; lessonIndex?: number; daily?: string; benchEdits?: Command[] }
 export interface Results {
   won: boolean; score: Score; prevBest: number; newBest: boolean; firstWin: boolean; reason: string | null;
   earned: string[]; lb: platform.Posted | "posting" | null; ranked: boolean;
 }
+interface ImpactPart { body: Body; number: number }
+interface BenchImpact { first: ImpactPart; second: ImpactPart; closingSpeed: number; impulse: number }
 
 export const app = {
   /** The full-page screen, or null on the chamber. */
@@ -65,6 +70,18 @@ export const app = {
   /** The mode whose setup panel shows on the modes screen. */
   setup: null as string | null,
   practiceDifficulty: 0,
+  benchMotion: [] as { speed: number; force: number }[],
+  benchReading: null as { speed: number; force: number } | null,
+  benchRunPeak: { speed: 0, force: 0 },
+  benchRunParts: 0,
+  benchImpactPairs: new Set<string>(),
+  benchImpact: null as BenchImpact | null,
+  benchGraph: false,
+  benchShape: null as string | null,
+  benchStroke: [] as { x: number; y: number }[],
+  benchTab: "parts" as "parts" | "links" | "tools" | "scene",
+  sceneDraft: null as string | null,
+  sceneError: false,
   results: null as Results | null,
   resultsAt: null as number | null,
   error: null as { text: string; until: number } | null,
@@ -107,7 +124,7 @@ export function openScreen(name: ScreenName | null): void {
   if (name === "results") ui.clearToasts!(); // run-end toasts are listed on the results screen itself
 }
 export function goTitle(): void { teardownPlay(); openScreen("title"); app.focusNext = "btn-play"; }
-export function openModes(): void { app.setup = null; openScreen("modes"); }
+export function openModes(): void { app.setup = null; app.sceneDraft = null; app.sceneError = false; openScreen("modes"); }
 export function openProgression(): void { openScreen("progression"); }
 export function openScores(): void { app.boardsKey++; openScreen("scores"); }
 
@@ -134,6 +151,7 @@ export function selectMode(id: string): void {
   else if (id === "journey") startJourney(nextJourneyIndex());
   else if (id === "daily") startDaily();
   else if (id === "score") openScores();
+  else if (id === "workbench") startWorkbench();
   else {
     // the setup panel opens below the cards (ui.js scrollIntoView): focusing its first control scrolls it in
     app.setup = id;
@@ -145,6 +163,38 @@ export function selectMode(id: string): void {
 // ------------------------------------------------------------------ start flows
 export function startLearn(i: number): void { startLevel(Content.LEARN_LESSONS[i]!, "learn", { lessonIndex: i }); }
 export function startJourney(i: number): void { startLevel(Content.JOURNEY_LEVELS[i]!, "journey", {}); }
+const BENCH_SLOT = "workbench.scene.v1";
+export function startWorkbench(edits: Command[] = []): void { startLevel(BENCH_LEVEL, "workbench", { benchEdits: edits }); }
+export function hasSavedBench(): boolean {
+  try { return storage.getText(BENCH_SLOT) !== null; } catch { return false; }
+}
+export function benchScene(action: "save" | "load" | "copy"): void {
+  try {
+    if (action === "save" || action === "copy") {
+      if (app.mode !== "workbench" || !app.session) return;
+      const scene = encodeScene(app.session.commandLog);
+      if (action === "save") storage.set(BENCH_SLOT, scene);
+      else clipboard.writeText(scene);
+      toast(action === "save" ? workbenchText("Scene saved on this device") : workbenchText("Scene copied"), true);
+    } else {
+      const edits = decodeScene(storage.getText(BENCH_SLOT));
+      if (edits) startWorkbench(edits);
+      else toast(workbenchText("The saved scene could not be opened"));
+    }
+  } catch { toast(workbenchText("The scene could not be transferred")); }
+}
+export function openSceneImport(): void {
+  app.sceneDraft = "";
+  app.sceneError = false;
+  app.focusNext = "bench-scene-text";
+  app.openedFrame = frame().frame;
+}
+export function importScene(): void {
+  const edits = decodeScene(app.sceneDraft);
+  if (!edits) { app.sceneError = true; return; }
+  app.sceneDraft = null;
+  startWorkbench(edits);
+}
 export function today(): string { return new Date(platform.nowMs()).toISOString().slice(0, 10); }
 export function startDaily(): void {
   const date = today();
@@ -167,10 +217,14 @@ export function startLevel(level: Level, mode: string, ctx: Ctx): void {
   teardownPlay();
   app.level = level;
   app.mode = mode;
-  app.ctx = ctx;
-  platform.save().progress.lastMode = mode;
-  platform.persist();
+  const { benchEdits, ...runCtx } = ctx;
+  app.ctx = runCtx;
+  if (mode !== "workbench") {
+    platform.save().progress.lastMode = mode;
+    platform.persist();
+  }
   const s = createGameSession({ level, seed: level.seed, mode: level.mode });
+  for (const edit of benchEdits ?? []) s.dispatch(edit);
   app.session = s;
   s.on(onSessionEvent);
   app.cursor = { x: CW / 2, y: CH * 0.6 };
@@ -183,6 +237,17 @@ export function startLevel(level: Level, mode: string, ctx: Ctx): void {
   app.results = null;
   app.resultsAt = null;
   app.error = null;
+  app.benchMotion = [];
+  app.benchReading = null;
+  app.benchRunParts = 0;
+  app.benchImpactPairs.clear();
+  app.benchImpact = null;
+  app.benchGraph = false;
+  app.benchShape = null;
+  app.benchStroke = [];
+  app.benchTab = "parts";
+  motionPeak = { speed: 0, force: 0 };
+  benchDrag = null;
   render.resetChamber();
   render.setTheme(Content.THEMES[level.theme]!);
   render.setSnapshot(s.state, 1);
@@ -207,12 +272,64 @@ export function teardownPlay(): void {
 // ------------------------------------------------------------------ chamber actions
 export const building = (): boolean => !!app.session && app.session.state.phase === "build";
 export const playing = (): boolean => !!app.session && app.screen === null && app.overlay === null;
-function cmdError(prefix: string, message: string): void { flashError(T(prefix, { reason: reasonText(message) })); }
-export function trySpawn(x: number, y: number): void {
+function actionReason(message: string): string {
+  if (message === "bench-edit-limit") return workbenchText("This scene has reached its edit limit.");
+  if (message === "bad-shape") return workbenchText("That part has an invalid shape.");
+  if (message === "tool-unavailable") return workbenchText("That tool cannot be used here");
+  return reasonText(message);
+}
+function cmdError(prefix: string, message: string): void { flashError(T(prefix, { reason: actionReason(message) })); }
+function trySpawn(x: number, y: number): boolean {
   const s = app.session;
-  if (!s || s.state.phase !== "build") return;
+  if (!s || s.state.phase !== "build") return false;
   const res = s.dispatch({ type: "spawn", material: app.material, x: Math.round(x * 4) / 4, y: Math.round(y * 4) / 4 });
   if (res.error) cmdError("Cannot spawn: {reason}", res.error.message);
+  return !res.error;
+}
+export function setBenchShape(shape: string | null): void {
+  app.benchShape = shape;
+  app.jointMode = false;
+  app.jointAnchor = null;
+  app.benchStroke = [];
+  benchDrag = null;
+  updateGhost();
+}
+function benchPart(shape: string, x = app.cursor.x, y = app.cursor.y): boolean {
+  const s = app.session;
+  if (!s || app.mode !== "workbench" || s.state.phase !== "build") return false;
+  const res = s.dispatch({ type: "spawn", material: app.material, shape, x, y, w: shape === "figure" ? 0.8 : 1.5, h: 1.5, angle: 0 });
+  if (res.error) cmdError("Cannot spawn: {reason}", res.error.message);
+  return !res.error;
+}
+export function placeAtCursor(): void {
+  const s = app.session;
+  if (!s || s.state.phase !== "build") return;
+  const { x, y } = app.cursor;
+  const placed = app.benchShape ? benchPart(app.benchShape, x, y) : trySpawn(x, y);
+  if (!placed || app.mode !== "workbench") return;
+
+  // Leave room for the widest quick-place part (1.5 units) at the next cursor.
+  const clearance = 0.875;
+  const occupied = s.state.bodies.map(bounds);
+  const isOpen = (cx: number, cy: number): boolean => occupied.every(([left, bottom, right, top]) =>
+    cx + clearance <= left || cx - clearance >= right || cy + clearance <= bottom || cy - clearance >= top);
+  let next = app.cursor, nearest = Infinity;
+  // Prefer a clear spot directly above, so quick-placed parts can hit each other under level gravity.
+  for (let cy = Math.ceil(y + 1); cy < CH; cy += 1) {
+    if (x >= 1 && x <= CW - 1 && isOpen(x, cy)) { next = { x, y: cy }; nearest = 0; break; }
+  }
+  if (nearest > 0) {
+    for (let cy = 1; cy < CH; cy += 1) {
+      for (let cx = 1; cx < CW; cx += 1) {
+        const distance = Math.hypot(cx - x, cy - y);
+        if (distance >= nearest) continue;
+        if (isOpen(cx, cy)) { next = { x: cx, y: cy }; nearest = distance; }
+      }
+    }
+  }
+  app.cursor = next;
+  render.setCursor(next.x, next.y);
+  updateGhost();
 }
 export function deleteSelected(): void {
   const s = app.session;
@@ -228,7 +345,7 @@ export function doUndo(): void {
   if (!r.ok) flashError(T("Nothing to undo"));
   else {
     audio.play("undo");
-    announce(T("Undid {action}", { action: T(`action.${r.undone!.type}`) }));
+    announce(T("Undid {action}", { action: r.undone!.type === "tool" ? workbenchText("tool") : T(`action.${r.undone!.type}`) }));
     if (app.selectedBody && !s.state.bodies.some((b) => b.id === app.selectedBody)) { app.selectedBody = null; render.setSelection(null); }
     render.setSnapshot(s.state, 1);
     updateGhost();
@@ -243,10 +360,46 @@ export function doRun(): void {
   app.selectedBody = null;
   app.jointMode = false;
   app.jointAnchor = null;
+  benchDrag = null;
+  app.benchStroke = [];
   render.setSelection(null);
+  if (app.mode === "workbench") {
+    app.benchReading = null;
+    benchPartOrder = s.state.bodies.map(body => body.id);
+    app.benchRunParts = s.state.bodies.length;
+    app.benchImpactPairs.clear();
+    app.benchImpact = null;
+    app.benchRunPeak = { speed: 0, force: 0 };
+  }
   audio.play("run-start");
   audio.setPhase("run");
   announce(T("Simulation running"));
+}
+export function stopWorkbench(): void {
+  const s = app.session;
+  if (!s || app.mode !== "workbench" || s.state.phase !== "run") return;
+  app.benchReading = app.benchRunParts ? app.benchRunPeak : null;
+  s.stopBench();
+  app.benchMotion = [];
+  motionPeak = { speed: 0, force: 0 };
+  benchDrag = null;
+  updateGhost();
+  audio.setPhase("build");
+  render.setSnapshot(s.state, 1);
+  announce(workbenchText("Returned to the bench layout"));
+}
+export function benchTool(tool: string): void {
+  const s = app.session;
+  if (!s || app.mode !== "workbench" || !app.selectedBody) return;
+  const result = s.dispatch({ type: "tool", target: app.selectedBody, tool });
+  if (result.error) flashError(workbenchText("That tool cannot be used here"));
+  else if (!s.state.bodies.some((body) => body.id === app.selectedBody)) {
+    app.selectedBody = null;
+    render.setSelection(null);
+  }
+}
+export function jostle(tool: "tilt" | "shake", x: number, y = 0): void {
+  app.session?.dispatch({ type: "jostle", tool, x, y });
 }
 export function selectMaterial(m: string): void {
   app.material = m;
@@ -257,10 +410,11 @@ export function selectMaterial(m: string): void {
 export function toggleJoint(j: string): void {
   const same = app.jointMode && app.joint === j;
   app.joint = j;
+  app.benchShape = null;
   app.jointMode = !same;
   app.jointAnchor = null;
   audio.play("ui-select");
-  announce(app.jointMode ? T("{joint} mode: select two bodies", { joint: T(Rules.JOINT_TYPES[j]!.name) }) : T("Joint mode off"));
+  announce(app.jointMode ? T("{joint} mode: select two bodies", { joint: T(Rules.BENCH_JOINT_TYPES[j]!.name) }) : T("Joint mode off"));
 }
 export function moveCursor(dx: number, dy: number): void {
   app.cursor.x = Math.max(0.5, Math.min(CW - 0.5, app.cursor.x + dx * 0.5));
@@ -271,7 +425,7 @@ export function moveCursor(dx: number, dy: number): void {
 }
 function updateGhost(): void {
   const s = app.session;
-  if (!s || s.state.phase !== "build") { render.setGhost(null); return; }
+  if (!s || s.state.phase !== "build" || app.benchShape) { render.setGhost(null); return; }
   const a = s.legal().find((x) => x.type === "spawn" && x.material === app.material);
   render.setGhost({ x: app.cursor.x, y: app.cursor.y, ok: !!a?.ok });
 }
@@ -318,6 +472,8 @@ export function pickAt(body: string | null, world: { x: number; y: number } | nu
 export function pauseGame(): void {
   const s = app.session;
   if (!s) return;
+  benchDrag = null;
+  app.benchStroke = [];
   s.setPaused(true);
   audio.play("pause");
   audio.setSuspended(true);
@@ -396,11 +552,12 @@ function onSessionEvent(ev: SessionEvent): void {
     for (const e of ev.events ?? []) {
       render.setSnapshot(s.state, 1);
       render.emitEvent(e);
-      if (e.type === "spawn") {
+      if (e.type === "spawn" && app.mode !== "workbench") {
         audio.play("spawn");
         unlocked(Progress.recordSpawn(platform.save().progress));
         platform.persist();
-      } else if (e.type === "joint") audio.play("joint");
+      } else if (e.type === "spawn" || e.type === "tool") audio.play("spawn");
+      else if (e.type === "joint") audio.play("joint");
       else if (e.type === "delete") audio.play("delete");
       else if (e.type === "reset") announce(T("Reset to build phase"));
     }
@@ -408,7 +565,7 @@ function onSessionEvent(ev: SessionEvent): void {
     render.setSnapshot(s.state, 1);
     updateGhost();
   } else if (ev.type === "command-error") {
-    flashError(T("Illegal action: {reason}", { reason: reasonText(ev.error?.message ?? "") }));
+    flashError(T("Illegal action: {reason}", { reason: actionReason(ev.error?.message ?? "") }));
   } else if (ev.type === "step") {
     for (const e of ev.events ?? []) {
       render.emitEvent(e);
@@ -530,13 +687,15 @@ onAction((e) => {
     case "cursor_right": arrow(1, 0); break;
     case "spawn":
       if (ui.focused() !== null) return; // Enter / Space on a focused button is the button's
-      later(() => trySpawn(app.cursor.x, app.cursor.y));
+      later(placeAtCursor);
       break;
     case "joint":
       if (level.allowedJoints.length && s.state.phase === "build") {
+        if (app.mode === "workbench") { app.benchShape = null; app.benchStroke = []; benchDrag = null; }
         app.jointMode = true;
         app.jointAnchor = null;
-        announce(T("{joint} mode: select two bodies", { joint: T(Rules.JOINT_TYPES[app.joint]!.name) }));
+        updateGhost();
+        announce(T("{joint} mode: select two bodies", { joint: T(Rules.BENCH_JOINT_TYPES[app.joint]!.name) }));
       }
       break;
     case "delete": later(deleteSelected); break;
@@ -566,6 +725,7 @@ export const view: render.Rect = { x: 0, y: 0, width: 0, height: 0 };
 const inView = (x: number, y: number): boolean => x >= view.x && y >= view.y && x <= view.x + view.width && y <= view.y + view.height;
 const onHud = (x: number, y: number): boolean => hudRects.some((r) => x >= r.x && y >= r.y && x <= r.x + r.width && y <= r.y + r.height);
 const presses: { x: number; y: number }[] = [];
+let benchDrag: { id: number; x: number; y: number } | null = null;
 let hover: { x: number; y: number } | null = null;
 let lastTouch = -1e9;
 /** Whether the spawn cursor shows: always on the old canvas; kept so. */
@@ -573,14 +733,56 @@ let cursorShown = true;
 onTouch((e) => {
   lastTouch = now();
   if (e.control) return;
+  if (benchGesture(e.id, e.phase, e.x, e.y)) return;
   if (e.phase === "start") presses.push({ x: e.x, y: e.y });
   else if (e.phase === "move") hover = { x: e.x, y: e.y };
 });
 onPointerButton((e) => {
-  if (e.button !== 0 || !e.pressed || now() - lastTouch < 0.6) return;
+  if (e.button !== 0 || now() - lastTouch < 0.6) return;
+  if (benchGesture(-1, e.pressed ? "start" : "end", e.x, e.y) || !e.pressed) return;
   presses.push({ x: e.x, y: e.y });
 });
 onPointerMove((x, y) => { if (now() - lastTouch >= 0.6) hover = { x, y }; });
+function benchGesture(id: number, phase: string, x: number, y: number): boolean {
+  if (app.mode !== "workbench" || !app.session || !playing()) return false;
+  if (building() && app.benchShape) {
+    const clamped = { x: Math.max(view.x, Math.min(view.x + view.width, x)), y: Math.max(view.y, Math.min(view.y + view.height, y)) };
+    const point = render.screenToWorld(clamped.x, clamped.y);
+    if (phase === "start" && !benchDrag && inView(x, y) && !onHud(x, y)) {
+      if (app.benchShape === "gear" || app.benchShape === "figure") {
+        benchPart(app.benchShape, point.x, point.y);
+      } else {
+        benchDrag = { id, x, y };
+        app.benchStroke = [point];
+      }
+    }
+    if (benchDrag?.id === id) {
+      if (phase === "move" && app.benchStroke.length < 128) app.benchStroke.push(point);
+      if (phase === "end" || phase === "cancel") {
+        const shape = phase === "end" ? interpretStroke([...app.benchStroke, point], app.benchShape) : null;
+        benchDrag = null;
+        app.benchStroke = [];
+        if (shape) {
+          const res = app.session.dispatch({ ...shape, type: "spawn", material: app.material });
+          if (res.error) cmdError("Cannot spawn: {reason}", res.error.message);
+        }
+      }
+    }
+    return true;
+  }
+  if (app.session.state.phase !== "run") return false;
+  if (phase === "start" && !benchDrag && inView(x, y) && !onHud(x, y)) benchDrag = { id, x, y };
+  if (benchDrag?.id === id && (phase === "end" || phase === "cancel")) {
+    const dx = (x - benchDrag.x) / Math.max(1, view.width), dy = (benchDrag.y - y) / Math.max(1, view.height);
+    benchDrag = null;
+    const clamp = (n: number): number => Math.max(-1, Math.min(1, n));
+    if (phase === "end" && Math.max(Math.abs(dx), Math.abs(dy)) > 0.06) {
+      if (Math.abs(dx) > Math.abs(dy)) jostle("tilt", clamp(dx * 4));
+      else jostle("shake", clamp(dx * 4), clamp(dy * 4));
+    }
+  }
+  return true;
+}
 /** ui.js: pointerdown picks (bodies as 0.5-radius spheres, else the floor); pointermove moves the cursor in the build phase. */
 function pointerInput(wasPlaying: boolean): void {
   const list = presses.splice(0);
@@ -588,6 +790,7 @@ function pointerInput(wasPlaying: boolean): void {
   hover = null;
   // a press that closed a panel or left a screen this frame belongs to that widget, not the chamber
   if (!wasPlaying || !playing() || app.resultsAt !== null) return;
+  if (h && benchDrag?.id === -1 && app.benchShape) benchGesture(-1, "move", h.x, h.y);
   const s = app.session!;
   if (h && s.state.phase === "build" && inView(h.x, h.y) && !onHud(h.x, h.y)) {
     const w = render.screenToWorld(h.x, h.y);
@@ -611,16 +814,48 @@ onFixedUpdate(() => {
   clockMs += 1000 / 60;
   const s = app.session;
   if (s && s.state.phase === "run" && !s.paused && app.screen === null) {
-    s.step(1);
+    const before = s.state.bodies;
+    const { events } = s.step(1);
     const st = s.state;
-    if (st.phase === "run" && app.level) {
-      const remain = Math.ceil((app.level.timeLimitTicks - (st.tick - st.runStartTick!)) * Rules.DT);
+    if (app.mode === "workbench") {
+      for (const event of events) {
+        if (event.type === "part-impact" && event.a && event.b) {
+          app.benchImpactPairs.add(event.a + ":" + event.b);
+          const { closingSpeed, impulse } = event;
+          if (closingSpeed == null || impulse == null || impulse <= (app.benchImpact?.impulse ?? 0)) continue;
+          const first = before.find(body => body.id === event.a);
+          const second = before.find(body => body.id === event.b);
+          if (!first || !second) continue;
+          app.benchImpact = {
+            first: { body: first, number: benchPartOrder.indexOf(first.id) + 1 },
+            second: { body: second, number: benchPartOrder.indexOf(second.id) + 1 },
+            closingSpeed, impulse,
+          };
+        }
+      }
+      const sample = motionSample(before, st.bodies, Rules.DT);
+      app.benchRunPeak.speed = Math.max(sample.speed, app.benchRunPeak.speed);
+      app.benchRunPeak.force = Math.max(sample.force, app.benchRunPeak.force);
+      motionPeak.speed = Math.max(sample.speed, motionPeak.speed);
+      motionPeak.force = Math.max(sample.force, motionPeak.force);
+      if (st.tick % 6 === 0) {
+        app.benchReading = st.bodies.length ? motionPeak : null;
+        if (app.benchGraph) {
+          app.benchMotion.push(motionPeak);
+          if (app.benchMotion.length > 60) app.benchMotion.shift();
+        }
+        motionPeak = { speed: 0, force: 0 };
+      }
+    } else if (st.phase === "run" && app.level && app.mode !== "workbench") {
+      const remain = Math.ceil(((app.level.timeLimitTicks ?? Infinity) - (st.tick - st.runStartTick!)) * Rules.DT);
       if (remain <= 5 && remain >= 1 && remain !== lastTickWarned) { lastTickWarned = remain; audio.play("tick"); }
     }
     render.setSnapshot(st, 0);
   }
   if (app.resultsAt !== null && clockMs >= app.resultsAt) { app.resultsAt = null; showResults(); }
 });
+let motionPeak = { speed: 0, force: 0 };
+let benchPartOrder: string[] = [];
 
 // ------------------------------------------------------------------ boot and lifecycle
 let lookKey = "";

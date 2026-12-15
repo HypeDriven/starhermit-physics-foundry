@@ -32,7 +32,8 @@ import {
 } from "starhermit:scene";
 import { GPUParticleEmitter } from "starhermit:particles";
 import { OffscreenCanvas, type OffscreenCanvasRenderingContext2D } from "starhermit:canvas";
-import { Rules, type GameEvent, type Level, type State, type Theme } from "./game.ts";
+import { hitsBody, shapePoints } from "../src/bench-geometry.js";
+import { Rules, type Body, type GameEvent, type Joint, type Level, type State, type Theme } from "./game.ts";
 import { SPARK_MAX, DUST_MAX, sparkCap, type Look } from "./quality.ts";
 
 const { w: CH_W, h: CH_H } = Rules.CHAMBER;
@@ -458,9 +459,10 @@ function buildLevel(level: Level): void {
 }
 
 // -------------------------------------------------------------- bodies and joints
-interface BodyView { mesh: Mesh; rim: Mesh; material: string }
+interface BodyView { mesh: Mesh; rim: Mesh; marker?: Mesh; flame?: Mesh; material: string; shapeKey: string }
 const bodyViews = new Map<string, BodyView>();
 const jointViews = new Map<string, Mesh>();
+const jointKinds = new Map<string, string>();
 const bodyGeo = new CylinderGeometry(0.5, 0.5, 0.6, 28);
 bodyGeo.rotateX(Math.PI / 2); // flat face toward the camera
 let sphereSegs = "";
@@ -468,13 +470,61 @@ let sphereGeo = new SphereGeometry(0.5, 40, 28);
 sphereGeo.rotateX(Math.PI / 2);
 const payloadRingGeo = new TorusGeometry(0.6, 0.045, 8, 40);
 const rimGeo = new TorusGeometry(0.52, 0.035, 8, 32);
+const rocketGeo = new CylinderGeometry(0.08, 0.16, 0.3, 7);
+const markerGeo = new TorusGeometry(0.27, 0.04, 8, 18);
+const markerMaterials = {
+  idle: new MeshBasicMaterial({ color: 0xffffff }),
+  laser: new MeshBasicMaterial({ color: 0xff6862 }),
+  lens: new MeshBasicMaterial({ color: 0x90dcff }),
+  target: new MeshBasicMaterial({ color: 0xaec569 }),
+  hot: new MeshBasicMaterial({ color: 0xffa04d }),
+};
+const beamGeo = new BoxGeometry(1, 0.026, 0.04);
+const beamViews: Mesh[] = [];
+function solidGeometry(body: Body): BufferGeometry {
+  const positions: number[] = [];
+  const extrude = (points: number[][]): void => {
+    const face = (p: number[], depth: number): number[] => [p[0]!, p[1]!, depth];
+    const front = 0.25, back = -0.2;
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i]!, b = points[(i + 1) % points.length]!;
+      positions.push(0, 0, front, ...face(a, front), ...face(b, front));
+      positions.push(0, 0, back, ...face(b, back), ...face(a, back));
+      positions.push(...face(a, back), ...face(b, back), ...face(b, front), ...face(a, back), ...face(b, front), ...face(a, front));
+    }
+  };
+  if (body.shape === "gear") {
+    const marks = 48;
+    extrude(Array.from({ length: marks }, (_, i) => {
+      const fraction = i % 4 === 1 || i % 4 === 2 ? 0.55 : 0.43;
+      const angle = 2 * Math.PI * i / marks;
+      return [Math.cos(angle) * body.w! * fraction, Math.sin(angle) * body.h! * fraction];
+    }));
+  } else if (body.shape === "figure") {
+    const profile = [[-.22,-.5],[-.04,-.5],[0,-.19],[.04,-.5],[.22,-.5],[.16,-.02],[.5,-.07],[.5,.06],[.18,.17],
+      [.15,.21],[.24,.28],[.24,.41],[.13,.5],[-.13,.5],[-.24,.41],[-.24,.28],[-.15,.21],[-.18,.17],[-.5,.06],[-.5,-.07],[-.16,-.02]];
+    extrude(profile.map(([x, y]) => [x! * body.w!, y! * body.h!]));
+  } else extrude(shapePoints(body.shape!, body.w!, body.h!, body.slope));
+  const geometry = new BufferGeometry();
+  geometry.setAttribute("position", new BufferAttribute(new Float32Array(positions), 3));
+  geometry.computeVertexNormals();
+  return geometry;
+}
 const detailed = (): boolean => !!look?.detailed;
-function getBodyView(b: { id: string; kind: string; material: string }): BodyView {
-  let v = bodyViews.get(b.id);
-  if (v) return v;
+function removeBodyView(view: BodyView): void {
+  bodyGroup.remove(view.mesh);
+  if (view.shapeKey) view.mesh.geometry.dispose();
+  (view.mesh.material as Material).dispose();
+  (view.rim.material as Material).dispose();
+}
+function getBodyView(b: Body): BodyView {
+  const shapeKey = b.shape ? `${b.shape}:${b.w}:${b.h}:${b.slope}` : "";
+  const old = bodyViews.get(b.id);
+  if (old?.shapeKey === shapeKey && old.material === b.material) return old;
+  if (old) removeBodyView(old);
   const mat = bodyMaterial(b.material, look?.budget.material ?? "physical");
-  if (detailed()) mat.map = texture(b.material);
-  const mesh = new Mesh(detailed() ? sphereGeo : bodyGeo, mat);
+  if (detailed() && !b.shape) mat.map = texture(b.material);
+  const mesh = new Mesh(b.shape ? solidGeometry(b) : detailed() ? sphereGeo : bodyGeo, mat);
   mesh.castShadow = (look?.shadows ?? 0) > 0;
   mesh.receiveShadow = true;
   if (b.kind === "payload") {
@@ -487,15 +537,22 @@ function getBodyView(b: { id: string; kind: string; material: string }): BodyVie
   mesh.add(rim);
   bodyGroup.add(mesh);
   if ("envMapIntensity" in mat) (mat as MeshStandardMaterial).envMap = look?.reflections ? envTex : null;
-  v = { mesh, rim, material: b.material };
+  const v = { mesh, rim, material: b.material, shapeKey };
   bodyViews.set(b.id, v);
   return v;
 }
 function getJointView(j: { id: string; type: string }): Mesh {
   let mesh = jointViews.get(j.id);
-  if (mesh) return mesh;
+  if (mesh && jointKinds.get(j.id) === j.type) return mesh;
+  if (mesh) { jointGroup.remove(mesh); disposeTree(mesh); }
+  const tail = ropeTail.get(j.id);
+  if (tail) { jointGroup.remove(tail); disposeTree(tail); ropeTail.delete(j.id); }
   const mat = j.type === "spring" ? mats.spring : mats.pin;
-  mesh = new Mesh(new BoxGeometry(1, j.type === "spring" ? 0.08 : 0.16, 0.1), mat);
+  mesh = new Mesh(new BoxGeometry(1, j.type === "rope" || j.type === "spring" ? 0.08 : 0.16, 0.1), mat);
+  if (j.type === "rope") mesh.add(new Mesh(new BoxGeometry(1, 0.08, 0.1), mat));
+  if (j.type === "hinge" || j.type === "motor" || j.type === "weld") {
+    mesh.add(new Mesh(new CylinderGeometry(0.18, 0.18, 0.18, 12).rotateX(Math.PI / 2), j.type === "motor" ? mats.spring : mat));
+  }
   if (j.type === "spring") {
     for (let i = 0; i < 5; i++) {
       const seg = new Mesh(new BoxGeometry(0.1, 0.22, 0.1), mat);
@@ -505,13 +562,42 @@ function getJointView(j: { id: string; type: string }): Mesh {
   }
   jointGroup.add(mesh);
   jointViews.set(j.id, mesh);
+  jointKinds.set(j.id, j.type);
   return mesh;
 }
 function clearViews(): void {
-  for (const v of bodyViews.values()) { bodyGroup.remove(v.mesh); (v.mesh.material as Material).dispose(); (v.rim.material as Material).dispose(); }
+  for (const v of bodyViews.values()) removeBodyView(v);
   bodyViews.clear();
   for (const m of jointViews.values()) { jointGroup.remove(m); disposeTree(m); }
   jointViews.clear();
+  jointKinds.clear();
+  for (const m of ropeTail.values()) { jointGroup.remove(m); disposeTree(m); }
+  ropeTail.clear();
+  for (const m of beamViews) m.visible = false;
+}
+function placeLine(mesh: Mesh, ax: number, ay: number, bx: number, by: number, z: number): void {
+  mesh.position.set((ax + bx) / 2 - CH_CX, (ay + by) / 2 - CH_CY, z);
+  mesh.rotation.z = Math.atan2(by - ay, bx - ax);
+  mesh.scale.x = Math.max(0.001, Math.hypot(bx - ax, by - ay));
+}
+const ropeTail = new Map<string, Mesh>();
+function placeJoint(mesh: Mesh, joint: Joint, ax: number, ay: number, bx: number, by: number): void {
+  if (joint.type !== "rope") { placeLine(mesh, ax, ay, bx, by, 0); return; }
+  let tail = ropeTail.get(joint.id);
+  if (!tail) {
+    tail = mesh.children[0] as Mesh;
+    mesh.remove(tail);
+    jointGroup.add(tail);
+    ropeTail.set(joint.id, tail);
+  }
+  const dx = bx - ax, dy = by - ay, length = Math.hypot(dx, dy);
+  const sag = 0.5 * Math.sqrt(Math.max(0, joint.restLength ** 2 - length ** 2));
+  const side = dx < 0 ? -1 : 1;
+  const mx = (ax + bx) / 2 + (length > 0.001 ? dy / length * sag * side : sag);
+  const my = (ay + by) / 2 - (length > 0.001 ? Math.abs(dx) / length * sag : 0);
+  placeLine(mesh, ax, ay, mx, my, 0);
+  placeLine(tail, mx, my, bx, by, 0);
+  tail.visible = true;
 }
 
 // -------------------------------------------------------------- overlay: ghost, selection, cursor
@@ -659,7 +745,7 @@ export function applyLook(next: Look): void {
     for (const v of bodyViews.values()) {
       const old = v.mesh.material as Material;
       v.mesh.material = bodyMaterial(v.material, b.material);
-      if (detailed()) (v.mesh.material as MeshStandardMaterial).map = texture(v.material);
+      if (detailed() && !v.shapeKey) (v.mesh.material as MeshStandardMaterial).map = texture(v.material);
       old.dispose();
     }
   }
@@ -828,8 +914,9 @@ export function pick(x: number, y: number): string | null {
     if (!v || !v.mesh.visible) continue;
     const px = v.mesh.position.x + CH_CX, py = v.mesh.position.y + CH_CY;
     const d2 = (w.x - px) ** 2 + (w.y - py) ** 2;
-    if (d2 > 0.25) continue;
-    const z = v.mesh.position.z + Math.sqrt(0.25 - d2);
+    if (b.shape && !hitsBody({ ...b, x: px, y: py }, w.x, w.y)) continue;
+    if (!b.shape && d2 > b.r ** 2) continue;
+    const z = v.mesh.position.z + (b.shape ? 0.25 : Math.sqrt(b.r ** 2 - d2));
     if (z > bestZ) { bestZ = z; best = b.id; }
   }
   return best;
@@ -864,9 +951,24 @@ export function update(dt: number, w: number, h: number, rect: Rect): void {
       v.mesh.visible = true;
       const isSel = selection === b.id;
       v.mesh.position.set(px - CH_CX, py - CH_CY, isSel ? 0.35 : 0.1);
-      v.mesh.rotation.z = b.id.charCodeAt(0) + px; // cheap deterministic spin cue
+      v.mesh.rotation.z = curSnap.mode === "workbench" ? b.angle ?? 0 : b.id.charCodeAt(0) + px;
+      if (b.water) v.mesh.scale.setScalar(b.r / 0.5);
+      else v.mesh.scale.setScalar(1);
+      if (b.shape) v.rim.scale.set(b.w ?? 1, b.h ?? 1, 1);
+      if (b.optic) {
+        if (!v.marker) { v.marker = new Mesh(markerGeo, markerMaterials.idle); v.marker.position.z = 0.35; v.mesh.add(v.marker); }
+        v.marker.visible = true;
+        v.marker.material = b.optic === "laser" ? markerMaterials.laser : b.optic === "lens" ? markerMaterials.lens
+          : (b.heat ?? 0) > 12 ? markerMaterials.hot : markerMaterials.target;
+      } else if (v.marker) v.marker.visible = false;
+      if (b.fuel) {
+        if (!v.flame) { v.flame = new Mesh(rocketGeo, markerMaterials.hot); v.mesh.add(v.flame); }
+        v.flame.visible = true;
+        v.flame.position.set(0, -(b.h ?? 1) / 2 - 0.04, 0.32);
+        v.flame.scale.y = curSnap.phase === "run" ? 1.6 : 0.8;
+      } else if (v.flame) v.flame.visible = false;
       (v.rim.material as MeshBasicMaterial).opacity = isSel ? 0.95 : 0;
-      if (isSel) {
+      if (isSel && !b.shape && !b.water) {
         selRing.visible = true;
         selRing.position.set(px - CH_CX, py - CH_CY, 0.06);
         if (!reducedMotion) {
@@ -881,7 +983,7 @@ export function update(dt: number, w: number, h: number, rect: Rect): void {
         if (selection === id) selection = null;
       }
     }
-    if (!selection || !seen.has(selection)) selRing.visible = false;
+    if (!selection || !curSnap.bodies.some((b) => b.id === selection && !b.shape && !b.water)) selRing.visible = false;
     const seenJ = new Set<string>();
     for (const j of curSnap.joints) {
       const a = curSnap.bodies.find((x) => x.id === j.a);
@@ -897,12 +999,20 @@ export function update(dt: number, w: number, h: number, rect: Rect): void {
         if (pb2) { bx = lerp(pb2.x, b.x, alpha); by = lerp(pb2.y, b.y, alpha); }
       }
       mesh.visible = true;
-      mesh.position.set((ax + bx) / 2 - CH_CX, (ay + by) / 2 - CH_CY, 0);
-      mesh.rotation.z = Math.atan2(by - ay, bx - ax);
-      mesh.scale.x = Math.max(0.05, Math.hypot(bx - ax, by - ay));
+      placeJoint(mesh, j, ax, ay, bx, by);
     }
     for (const [id, m] of jointViews) if (!seenJ.has(id)) m.visible = false;
+    for (const [id, m] of ropeTail) if (!seenJ.has(id)) m.visible = false;
   } else selRing.visible = false;
+  const beams = curSnap?.beams ?? [];
+  for (let i = 0; i < Math.max(beamViews.length, beams.length); i++) {
+    const beam = beams[i];
+    let mesh = beamViews[i];
+    if (!beam) { if (mesh) mesh.visible = false; continue; }
+    if (!mesh) { mesh = new Mesh(beamGeo, markerMaterials.laser); beamViews.push(mesh); jointGroup.add(mesh); }
+    mesh.visible = true;
+    placeLine(mesh, beam.x, beam.y, beam.endX, beam.endY, 0.48);
+  }
 
   // ambient animation (suppressed by reduced motion / paused)
   if (!reducedMotion && !paused) {
