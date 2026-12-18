@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T07:01:05.656455+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-12-17T16:04:47.906864+00:00",
+    "coverArtUpdatedAt": "2026-12-18T18:11:46.2365+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-12-17T16:04:47.892972+00:00",
+      "deployedAt": "2026-12-18T18:11:46.223838+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.71.0",
+      "engineVersion": "1.72.0",
       "deployWarning": null
     },
     "description": "Experiment with materials, joints, tools, and characters in an interactive physics sandbox.",
@@ -36,10 +36,10 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-12-17T16:04:48.037Z",
-  "sourceCommit": "2d04d95dde19be2e173465eb1908c06ccc2ca3b8",
-  "bytesReceived": 1895971,
-  "archiveSha256": "d768e229cde4607d30294d80ef83a43c3e98ffc93c64971ca8b98d9f9acbb888",
+  "publishedAt": "2026-12-18T18:11:46.360Z",
+  "sourceCommit": "126f8cd16ca48b310f32c50907ac74a415d1a73b",
+  "bytesReceived": 1895994,
+  "archiveSha256": "2964b5724b676e225004b7a704ed176f23116b19801f9e29e9350ebd0dbfa33a",
   "indexSha256": "6e54320b3ffe1b9e70b21fee7879e581dbd6af9ffc7282a15d8d27443b76c87b",
   "result": {
     "staged": false,
@@ -48,10 +48,10 @@
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 1895971,
+    "bytesReceived": 1895994,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.71.0",
+    "engineVersion": "1.72.0",
     "deployWarning": null
   },
   "liveVerification": {
